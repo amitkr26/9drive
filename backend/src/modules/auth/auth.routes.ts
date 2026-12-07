@@ -63,6 +63,7 @@ authRouter.post('/login', async (req, res, next) => {
     const body = loginSchema.parse(req.body)
     const user = await prisma.user.findUnique({ where: { email: body.email } })
     if (!user || !(await verifyPassword(user.passwordHash, body.password))) return res.status(401).json({ code: 'AUTH_INVALID_CREDENTIALS', message: 'Invalid email or password.' })
+    if (user.status !== 'active') return res.status(403).json({ code: 'AUTH_ACCOUNT_DISABLED', message: 'Account is disabled.' })
     const tokens = await createSession(user.id, req)
     setAuthCookies(res, tokens.accessToken, tokens.refreshToken)
     return res.json({ user: { id: user.id, name: user.name, email: user.email } })
@@ -166,7 +167,9 @@ authRouter.post('/google/exchange', async (req, res, next) => {
     const body = googleExchangeSchema.parse(req.body)
     const handoff = await prisma.authHandoff.findFirst({ where: { tokenHash: hashToken(body.token), usedAt: null, expiresAt: { gt: new Date() } }, include: { user: true } })
     if (!handoff) return res.status(401).json({ code: 'AUTH_GOOGLE_HANDOFF_INVALID', message: 'Google login session expired.' })
-    await prisma.authHandoff.update({ where: { id: handoff.id }, data: { usedAt: new Date() } })
+    const claimed = await prisma.authHandoff.updateMany({ where: { id: handoff.id, usedAt: null, expiresAt: { gt: new Date() } }, data: { usedAt: new Date() } })
+    if (claimed.count !== 1) return res.status(401).json({ code: 'AUTH_GOOGLE_HANDOFF_INVALID', message: 'Google login session expired.' })
+    if (handoff.user.status !== 'active') return res.status(403).json({ code: 'AUTH_ACCOUNT_DISABLED', message: 'Account is disabled.' })
     const tokens = await createSession(handoff.userId, req)
     setAuthCookies(res, tokens.accessToken, tokens.refreshToken)
     return res.json({ user: { id: handoff.user.id, name: handoff.user.name, email: handoff.user.email } })
@@ -182,10 +185,11 @@ authRouter.post('/refresh', async (req, res, next) => {
     if (!refreshTokenValue) return res.status(401).json({ code: 'AUTH_SESSION_EXPIRED', message: 'Refresh token expired.' })
     const tokenHash = hashToken(refreshTokenValue)
     const result = await prisma.$transaction(async (tx) => {
-      const refreshToken = await tx.refreshToken.findUnique({ where: { tokenHash }, include: { session: true } })
+      const refreshToken = await tx.refreshToken.findUnique({ where: { tokenHash }, include: { session: { include: { user: { select: { status: true } } } } } })
       if (!refreshToken) {
-        const legacySession = await tx.userSession.findFirst({ where: { refreshTokenHash: tokenHash, revokedAt: null, expiresAt: { gt: new Date() } } })
+        const legacySession = await tx.userSession.findFirst({ where: { refreshTokenHash: tokenHash, revokedAt: null, expiresAt: { gt: new Date() } }, include: { user: { select: { status: true } } } })
         if (!legacySession) return { status: 'invalid' as const }
+        if (legacySession.user.status !== 'active') return { status: 'disabled' as const }
         const replacement = randomToken()
         await tx.refreshToken.create({ data: { sessionId: legacySession.id, tokenHash, usedAt: new Date() } })
         await tx.refreshToken.create({ data: { sessionId: legacySession.id, tokenHash: hashToken(replacement) } })
@@ -197,6 +201,10 @@ authRouter.post('/refresh', async (req, res, next) => {
         return { status: 'reused' as const }
       }
       if (refreshToken.session.revokedAt || refreshToken.session.expiresAt <= new Date()) return { status: 'expired' as const }
+      if (refreshToken.session.user.status !== 'active') {
+        await tx.userSession.update({ where: { id: refreshToken.sessionId }, data: { revokedAt: new Date() } })
+        return { status: 'disabled' as const }
+      }
 
       const replacement = randomToken()
       const marked = await tx.refreshToken.updateMany({ where: { id: refreshToken.id, usedAt: null, revokedAt: null }, data: { usedAt: new Date() } })
@@ -209,7 +217,10 @@ authRouter.post('/refresh', async (req, res, next) => {
       return { status: 'ok' as const, userId: refreshToken.session.userId, sessionId: refreshToken.sessionId, refreshToken: replacement }
     })
 
-    if (result.status !== 'ok') return res.status(401).json({ code: result.status === 'reused' ? 'AUTH_REFRESH_TOKEN_REUSED' : 'AUTH_SESSION_EXPIRED', message: 'Refresh token is no longer valid.' })
+    if (result.status !== 'ok') {
+      if (result.status === 'disabled') return res.status(403).json({ code: 'AUTH_ACCOUNT_DISABLED', message: 'Account is disabled.' })
+      return res.status(401).json({ code: result.status === 'reused' ? 'AUTH_REFRESH_TOKEN_REUSED' : 'AUTH_SESSION_EXPIRED', message: 'Refresh token is no longer valid.' })
+    }
     const accessToken = signAccessToken({ sub: result.userId, sid: result.sessionId })
     setAuthCookies(res, accessToken, result.refreshToken)
     return res.json({ status: 'ok' })

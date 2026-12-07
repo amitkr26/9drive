@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { prisma } from '../../config/prisma.js'
 import { env } from '../../config/env.js'
 import { requireAuth, type AuthRequest } from '../../middleware/auth.middleware.js'
-import { hashToken, randomToken } from '../../utils/crypto.js'
+import { hashToken, randomToken, decryptText, encryptText } from '../../utils/crypto.js'
 import { getAuthedGoogleClient, syncGoogleAppFolderFiles, syncGoogleQuota } from '../google/google.service.js'
 import { deleteS3Object, syncS3Quota, createS3Client, getS3ConfigForAccount } from '../s3/s3.service.js'
 import { streamProviderFile } from './stream-file.js'
@@ -17,6 +17,18 @@ import { createAuditLog } from '../../utils/audit.js'
 
 
 export const fileRouter = Router()
+
+// Share tokens are stored encrypted at rest so a database leak does not expose
+// working public links. Rows created before encryption was introduced still
+// contain the raw token, so fall back to the stored value when decryption fails.
+function shareTokenValue(storedToken: string | null | undefined) {
+  if (!storedToken) return null
+  try {
+    return decryptText(storedToken)
+  } catch {
+    return storedToken
+  }
+}
 
 fileRouter.get('/preview/:token', async (req, res, next) => {
   try {
@@ -220,7 +232,8 @@ fileRouter.get('/shared-links', async (req: AuthRequest, res, next) => {
     })
     return res.json({
       shares: shares.filter((share) => share.file.status === 'active').map((share) => {
-        const url = share.token ? `${env.FRONTEND_URL}/public/files/${share.token}` : null
+        const token = shareTokenValue(share.token)
+        const url = token ? `${env.FRONTEND_URL}/public/files/${token}` : null
         return {
           id: share.id,
           url,
@@ -288,11 +301,14 @@ fileRouter.post('/:id/share', async (req: AuthRequest, res, next) => {
     const existingShare = await prisma.fileShare.findFirst({ where: { fileId: file.id, userId: req.user!.id, enabled: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }, orderBy: { createdAt: 'desc' } })
 
     let shareId = existingShare?.id
-    let token = existingShare?.token
+    let token = shareTokenValue(existingShare?.token)
     if (!existingShare) {
       token = randomToken(32)
-      const share = await prisma.fileShare.create({ data: { fileId: file.id, userId: req.user!.id, token, tokenHash: hashToken(token) } })
+      const share = await prisma.fileShare.create({ data: { fileId: file.id, userId: req.user!.id, token: encryptText(token), tokenHash: hashToken(token) } })
       shareId = share.id
+    } else if (!token) {
+      token = randomToken(32)
+      await prisma.fileShare.update({ where: { id: existingShare.id }, data: { token: encryptText(token), tokenHash: hashToken(token) } })
     }
 
     return res.status(existingShare ? 200 : 201).json({ url: `${env.FRONTEND_URL}/public/files/${token}`, shareId })

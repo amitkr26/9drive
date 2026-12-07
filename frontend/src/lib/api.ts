@@ -21,7 +21,12 @@ async function refreshAccessToken() {
 }
 
 export function getCsrfToken() {
-  return document.cookie.split('; ').find((value) => value.startsWith('9drive.csrf='))?.split('=').slice(1).join('=') ?? ''
+  const raw = document.cookie.split('; ').find((value) => value.startsWith('9drive.csrf='))?.split('=').slice(1).join('=') ?? ''
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
 }
 
 export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
@@ -42,6 +47,9 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
     throw new Error(error.message ?? 'Request failed')
   }
 
+  if (response.status === 204) return undefined as T
+  const contentType = response.headers.get('content-type') ?? ''
+  if (!contentType.includes('application/json')) return undefined as T
   return response.json() as Promise<T>
 }
 
