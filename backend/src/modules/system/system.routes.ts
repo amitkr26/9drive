@@ -4,13 +4,21 @@ import { promisify } from 'util'
 import os from 'os'
 import path from 'path'
 import fs from 'fs'
+import { z } from 'zod'
 import { requireAdmin, type AuthRequest } from '../../middleware/auth.middleware.js'
 import { prisma } from '../../config/prisma.js'
+import { env } from '../../config/env.js'
 import { decryptText, encryptText } from '../../utils/crypto.js'
 import Busboy from 'busboy'
 
 export const systemRouter = Router()
 const execFileAsync = promisify(execFile)
+
+const googleConfigSchema = z.object({
+  clientId: z.string().trim().min(1).max(512),
+  clientSecret: z.string().min(1).max(512).optional(),
+  redirectUri: z.string().url().max(2048).optional(),
+})
 
 function mysqlConnection() {
   const databaseUrl = process.env.DATABASE_URL
@@ -107,10 +115,10 @@ systemRouter.get('/update-log', requireAdmin, (req, res) => {
       log: logContent
     })
   } catch (error: any) {
+    console.error('Failed to read update log:', error instanceof Error ? error.message : error)
     return res.status(500).json({
       code: 'READ_LOG_FAILED',
-      message: 'Failed to read update log file.',
-      error: error.message
+      message: 'Failed to read update log file.'
     })
   }
 })
@@ -152,7 +160,7 @@ systemRouter.get('/google-config', requireAdmin, async (req: AuthRequest, res, n
 
 systemRouter.post('/google-config', requireAdmin, async (req, res, next) => {
   try {
-    const { clientId, clientSecret, redirectUri } = req.body
+    const { clientId, clientSecret, redirectUri } = googleConfigSchema.parse(req.body ?? {})
 
     if (!clientId) {
       return res.status(400).json({ code: 'BAD_REQUEST', message: 'Client ID is required.' })
@@ -242,13 +250,18 @@ systemRouter.post('/restore', requireAdmin, async (req, res, next) => {
       return res.status(400).json({ code: 'BAD_REQUEST', message: 'multipart/form-data required.' })
     }
 
-    const busboy = Busboy({ headers: req.headers, limits: { files: 1 } })
+    const busboy = Busboy({ headers: req.headers, limits: { files: 1, fileSize: env.MAX_UPLOAD_BYTES } })
     temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), '9drive-restore-'))
     const restorePath = path.join(temporaryDirectory, 'restore.sql')
     let fileReceived = false
+    let fileTooLarge = false
     const writePromise = new Promise<void>((resolve, reject) => {
       busboy.on('file', (_name, fileStream) => {
         fileReceived = true
+        fileStream.on('limit', () => {
+          fileTooLarge = true
+          fileStream.resume()
+        })
         fileStream.pipe(fs.createWriteStream(restorePath).on('finish', resolve).on('error', reject))
       })
       busboy.on('error', reject)
@@ -258,6 +271,7 @@ systemRouter.post('/restore', requireAdmin, async (req, res, next) => {
     })
     req.pipe(busboy)
     await writePromise
+    if (fileTooLarge) throw new Error('Backup file exceeds the maximum allowed size.')
     const header = Buffer.alloc(4096)
     const descriptor = fs.openSync(restorePath, 'r')
     const bytesRead = fs.readSync(descriptor, header, 0, header.length, 0)

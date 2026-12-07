@@ -116,6 +116,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
     let batchMeta: UploadMeta[] | null = null
     let responded = false
     let fileSeen = false
+    let fieldError: string | null = null
     const reservedBytesByAccount = new Map<string, bigint>()
     const completed: Array<Record<string, unknown>> = []
     const failed: Array<{ fileName: string; code: string; message: string }> = []
@@ -129,13 +130,24 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
       return res.status(status).json({ code, message })
     }
 
-    const parseBatchMeta = (value: string) => JSON.parse(value).map((item: { fieldName: string; fileName: string; mimeType: string; sizeBytes: string | number; folderId?: string }) => ({
-      fieldName: item.fieldName,
-      fileName: item.fileName,
-      mimeType: item.mimeType,
-      sizeBytes: BigInt(item.sizeBytes),
-      folderId: item.folderId,
-    })) as UploadMeta[]
+    const parseBatchMeta = (value: string) => {
+      const parsed = JSON.parse(value) as unknown
+      if (!Array.isArray(parsed) || parsed.length > 25) throw new Error('Invalid filesMeta payload.')
+      return parsed.map((item) => {
+        if (!item || typeof item !== 'object') throw new Error('Invalid filesMeta entry.')
+        const entry = item as { fieldName?: unknown; fileName?: unknown; mimeType?: unknown; sizeBytes?: unknown; folderId?: unknown }
+        if (typeof entry.fieldName !== 'string' || typeof entry.fileName !== 'string' || typeof entry.mimeType !== 'string') throw new Error('Invalid filesMeta entry.')
+        const sizeBytes = BigInt(entry.sizeBytes as string | number)
+        if (sizeBytes < 0n) throw new Error('Invalid filesMeta size.')
+        return {
+          fieldName: entry.fieldName,
+          fileName: entry.fileName,
+          mimeType: entry.mimeType,
+          sizeBytes,
+          folderId: typeof entry.folderId === 'string' ? entry.folderId : undefined,
+        }
+      }) as UploadMeta[]
+    }
 
     const metaForFile = (fieldName: string, info: { filename: string; mimeType: string }) => {
       if (batchMeta) return batchMeta.find((item) => item.fieldName === fieldName)
@@ -210,6 +222,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
           await uploadS3Object(config, providerFileId, countedStream, meta.mimeType)
           await prisma.file.update({ where: { id: provisionalFile.id }, data: { providerFileId, status: 'active' } })
           completed.push({ ...provisionalFile, providerFileId, status: 'active', sizeBytes: provisionalFile.sizeBytes.toString() })
+          await createAuditLog(req.user!.id, 'UPLOAD_FILE', 'file', provisionalFile.id, { name: fileName, size: meta.sizeBytes.toString(), provider: 's3' })
           logUpload('s3 upload completed', { sessionId: session.id, accountId: account.id, fileName })
         } else {
           const auth = await getAuthedGoogleClient(account)
@@ -250,6 +263,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
         if (file) {
           logUpload('database file created', { sessionId: session.id, fileId: file.id, accountId: account.id })
           completed.push({ ...file, sizeBytes: file.sizeBytes.toString() })
+          await createAuditLog(req.user!.id, 'UPLOAD_FILE', 'file', file.id, { name: file.name, size: file.sizeBytes.toString(), provider: 'google_drive' })
         }
         await prisma.uploadSession.update({ where: { id: session.id }, data: { status: 'completed', completedAt: new Date() } })
         if (account.provider === 's3') syncS3Quota(account.id).catch(() => undefined)
@@ -265,15 +279,24 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
     }
 
     busboy.on('field', (name, value) => {
-      if (name === 'sizeBytes') fields.sizeBytes = BigInt(value)
-      if (name === 'fileName') fields.fileName = value
-      if (name === 'mimeType') fields.mimeType = value
-      if (name === 'folderId') fields.folderId = value
-      if (name === 'filesMeta') batchMeta = parseBatchMeta(value)
+      try {
+        if (name === 'sizeBytes') fields.sizeBytes = BigInt(value)
+        if (name === 'fileName') fields.fileName = value
+        if (name === 'mimeType') fields.mimeType = value
+        if (name === 'folderId') fields.folderId = value
+        if (name === 'filesMeta') batchMeta = parseBatchMeta(value)
+      } catch {
+        fieldError = 'Invalid upload metadata.'
+      }
     })
 
     busboy.on('file', (name, fileStream, info) => {
       fileSeen = true
+      if (fieldError) {
+        fileStream.resume()
+        failed.push({ fileName: info.filename, code: 'UPLOAD_INVALID_METADATA', message: fieldError })
+        return
+      }
       pendingUploads.push(uploadOne(name, fileStream, info))
     })
 
@@ -286,6 +309,7 @@ export async function handleUpload(req: AuthRequest, res: Response, next: NextFu
     })
 
     busboy.on('finish', () => {
+      if (!responded && fieldError && pendingUploads.length === 0) return fail(400, 'UPLOAD_INVALID_METADATA', fieldError)
       if (!responded && !fileSeen) return fail(400, 'UPLOAD_FILE_REQUIRED', 'file field required.')
       Promise.all(pendingUploads).then(() => {
         if (responded) return
@@ -472,6 +496,14 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
     const endByte = BigInt(match[2])
     const totalBytes = BigInt(match[3])
 
+    if (session.status !== 'uploading') return res.status(409).json({ code: 'UPLOAD_SESSION_CLOSED', message: 'Upload session is no longer active.' })
+    if (totalBytes !== session.sizeBytes) return res.status(400).json({ code: 'UPLOAD_SIZE_MISMATCH', message: 'Content-Range total does not match the declared file size.' })
+    if (startByte > endByte || endByte >= totalBytes) return res.status(400).json({ code: 'INVALID_CONTENT_RANGE', message: 'Invalid Content-Range bounds.' })
+    const declaredLength = req.header('content-length')
+    if (declaredLength && BigInt(declaredLength) !== endByte - startByte + 1n) {
+      return res.status(400).json({ code: 'INVALID_CONTENT_LENGTH', message: 'Content-Length does not match Content-Range.' })
+    }
+
     if (!session.googleSessionUri || !session.targetConnectedAccountId) {
       return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', message: 'Only Google Drive resumable uploads supported.' })
     }
@@ -502,7 +534,8 @@ uploadRouter.put('/resumable/chunk/:id', requireAuth, async (req: AuthRequest, r
 
     if (putRes.ok) {
       // Completed! Parse metadata
-      const fileMeta = await putRes.json() as { id: string; name: string; mimeType: string }
+      const fileMeta = await putRes.json() as { id?: string; name?: string; mimeType?: string }
+      if (!fileMeta.id) throw new Error('Google Drive did not return a file id.')
 
       let existingFile = await prisma.file.findFirst({
         where: { providerFileId: fileMeta.id, userId: req.user!.id }

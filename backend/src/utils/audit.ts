@@ -1,6 +1,7 @@
 import { prisma } from '../config/prisma.js'
+import type { Prisma } from '@prisma/client'
 
-export async function createAuditLog(userId: string, action: string, entityType: string, entityId?: string, metadata?: any) {
+export async function createAuditLog(userId: string, action: string, entityType: string, entityId?: string, metadata?: Record<string, unknown>) {
   try {
     await prisma.auditLog.create({
       data: {
@@ -8,7 +9,7 @@ export async function createAuditLog(userId: string, action: string, entityType:
         action,
         entityType,
         entityId,
-        metadata: metadata ? JSON.stringify(metadata) : undefined
+        metadata: metadata ? (JSON.parse(JSON.stringify(metadata)) as Prisma.InputJsonValue) : undefined
       }
     })
   } catch (error) {

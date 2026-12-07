@@ -16,7 +16,11 @@ Google and S3 credentials are encrypted with AES-256-GCM before database storage
 
 ## File privacy
 
-Uploads are private by default. Public Google Drive permissions are explicit, read-only by default, and writer permissions require confirmation. Public permissions can be revoked. Application share links are separate proxy links and should be treated as bearer credentials.
+Uploads are private by default. Public Google Drive permissions are explicit, read-only by default, and writer permissions require confirmation. Public permissions can be revoked. Application share links are separate proxy links and should be treated as bearer credentials. Share tokens are stored encrypted and looked up by hash, so a database read does not expose working links.
+
+## Uploads and downloads
+
+Multipart upload metadata is validated before streaming and malformed metadata cannot crash the process. Resumable chunk requests must match the declared file size and Content-Range bounds. Download file names are sanitized before they are placed in `Content-Disposition`.
 
 ## Administration
 
@@ -26,9 +30,9 @@ The current rate limiter is process-local and suitable for one backend instance.
 
 ## Dependency status
 
-The latest backend production audit reports six unresolved advisories: `prisma` and `@prisma/config` through `deepmerge-ts`, plus `archiver` and `readdir-glob` through `minimatch`. npm only offers Prisma 7 or Archiver 7 fixes, so those upgrades require a separate compatibility review. Backend runtime totals are 3 moderate and 3 high.
+The latest backend production audit reports seven unresolved advisories: `prisma` and `@prisma/config` through `deepmerge-ts`/`effect`, plus `archiver` and `readdir-glob` through `minimatch`. npm only offers Prisma 7 or Archiver 7 fixes, so those upgrades require a separate compatibility review. Backend runtime totals are 3 moderate and 4 high.
 
-The frontend production audit reports two unresolved advisories: `react-router` (high) and `react-router-dom` (moderate). The full frontend audit also reports development/build-chain advisories in `vite`, `vite-plugin-pwa`, `workbox-build`, `rollup`, `postcss`, `source-map-js`, `nanoid`, `browserslist`, `baseline-browser-mapping`, `fast-uri`, `glob`, `minimatch`, `brace-expansion`, `deepmerge`, and Vitest's `vitest`/`tinypool`/`@vitest/mocker` packages. No forced major upgrade was applied during this phase.
+The frontend production audit currently reports no unresolved advisories. The full frontend audit, which includes development/build-chain packages, still reports advisories in `vite-plugin-pwa`, `workbox-build`, `glob`, `minimatch`, and Vitest's `vitest`/`tinypool`/`@vitest/mocker` packages. No forced major upgrade was applied during this phase.
 
 ## Reporting
 
